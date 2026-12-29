@@ -2639,6 +2639,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferraille-express"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "rules",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4698,13 +4706,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
-name = "roborally"
-version = "0.1.0"
-dependencies = [
- "bevy",
-]
-
-[[package]]
 name = "rodio"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4730,6 +4731,10 @@ dependencies = [
  "typeid",
  "unicode-ident",
 ]
+
+[[package]]
+name = "rules"
+version = "0.1.0"
 
 [[package]]
 name = "rustc-hash"

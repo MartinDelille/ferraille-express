@@ -1,0 +1,31 @@
+; North workshop
+; .  floor      #  pit          +  repair workshop
+; ^ v < >  conveyor             1-9  beacon      A-H  start
+; Columns and rows start at 0, in the top left corner.
+...........+
+.....#....2.
+.....#......
+.1...>>>>...
+......##..v.
+^..+......v.
+^...##....v.
+^...#..+..v.
+^......3....
+^..<<<...#..
+............
+..A.B..C.D..
+
+; wall <column> <row> <side N, E, S or W>
+wall 2 4 N
+wall 3 4 N
+wall 7 8 N
+wall 4 10 N
+wall 8 10 N
+wall 2 7 W
+wall 6 7 E
+wall 6 2 W
+wall 9 2 E
+
+; laser <column> <row> <direction of the shot>
+laser 2 7 E
+laser 6 2 E
