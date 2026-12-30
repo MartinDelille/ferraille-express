@@ -5,11 +5,14 @@ use std::collections::VecDeque;
 use bevy::prelude::*;
 use rules::{Cell, GameEvent, Program, Robot, STEPS};
 
+use crate::camera::Chase;
 use crate::scene::{RobotModel, orientation, pose, position};
 use crate::session::{NAMES, NewGame, Phase, Session, TurnPlayed};
 
 /// Speed factor while the player holds the space bar.
 const FAST_FORWARD: f32 = 4.0;
+/// Speed factor when the camera follows a robot: a close view looks faster.
+const CLOSE_SPEED: f32 = 0.7;
 const LOG_LINES: usize = 9;
 
 /// What the interface shows. During the animation, the game is already one
@@ -20,6 +23,8 @@ pub struct Dashboard {
     pub priority: usize,
     pub turn: usize,
     pub step: Option<usize>,
+    /// The robot that the last event is about.
+    pub active_robot: Option<usize>,
     pub program: Program,
     pub log: VecDeque<String>,
 }
@@ -31,6 +36,7 @@ impl Dashboard {
             priority: session.game.priority(),
             turn: session.game.turn(),
             step: None,
+            active_robot: None,
             program: [None; STEPS],
             log: VecDeque::new(),
         }
@@ -57,6 +63,10 @@ struct Playback {
     current: Option<Current>,
 }
 
+/// Moves the robots. The camera moves after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AnimateTurn;
+
 /// Beam visible during a shot.
 #[derive(Component)]
 struct Beam;
@@ -71,7 +81,9 @@ impl Plugin for AnimationPlugin {
             .add_systems(PreUpdate, reset)
             .add_systems(
                 Update,
-                (load_turn, animate.run_if(in_state(Phase::Running))).chain(),
+                (load_turn, animate.run_if(in_state(Phase::Running)))
+                    .chain()
+                    .in_set(AnimateTurn),
             );
     }
 }
@@ -126,6 +138,7 @@ fn animate(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     session: Res<Session>,
+    chase: Res<Chase>,
     mut dashboard: ResMut<Dashboard>,
     mut playback: ResMut<Playback>,
     mut phase: ResMut<NextState<Phase>>,
@@ -134,6 +147,9 @@ fn animate(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    if chase.is_flying_in() {
+        return;
+    }
     if playback.current.is_none() {
         let Some(event) = playback.queue.pop_front() else {
             // End of the turn: the dashboard catches up with the real game state.
@@ -178,11 +194,10 @@ fn animate(
     let Some(current) = &mut playback.current else {
         return;
     };
-    let speed = if keys.pressed(KeyCode::Space) {
-        FAST_FORWARD
-    } else {
-        1.0
-    };
+    let mut speed = if chase.is_close() { CLOSE_SPEED } else { 1.0 };
+    if keys.pressed(KeyCode::Space) {
+        speed *= FAST_FORWARD;
+    }
     current.elapsed += time.delta_secs() * speed;
     let progress = (current.elapsed / current.duration).min(1.0);
     for (model, mut transform) in &mut models {
@@ -256,6 +271,14 @@ fn apply_motion(
 
 /// Updates the dashboard and the log at the start of an event.
 fn record(dashboard: &mut Dashboard, event: &GameEvent) {
+    if let GameEvent::OrderPlayed { robot, .. }
+    | GameEvent::Fall { robot }
+    | GameEvent::Beacon { robot, .. }
+    | GameEvent::Respawn { robot, .. }
+    | GameEvent::Victory { robot } = event
+    {
+        dashboard.active_robot = Some(*robot);
+    }
     match event {
         GameEvent::Step(step) => {
             dashboard.step = Some(*step);

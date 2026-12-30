@@ -1,86 +1,243 @@
-//! Orthographic camera: top view, or tilted view with the C key.
+//! Camera: whole board seen from above or tilted (C key), and a 3D view that
+//! follows a robot while the turn runs (V key).
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use bevy::camera::ScalingMode;
+use bevy::camera::Viewport;
 use bevy::prelude::*;
 
+use crate::animation::{AnimateTurn, Dashboard};
 use crate::interface::{BOTTOM_HEIGHT, RIGHT_WIDTH};
-use crate::session::Session;
+use crate::scene::RobotModel;
+use crate::session::{PLAYER, Phase, Session};
 
 const TILTED_ANGLE: f32 = 0.85;
-const DISTANCE: f32 = 40.0;
+/// Seconds to fly between the board view and the chase view.
+const FLIGHT: f32 = 0.9;
+/// Field of view of the board view: so narrow that the board looks flat. A real
+/// orthographic projection needs other shaders, and the scene disappears while
+/// they compile.
+const BOARD_FOV: f32 = 0.12;
+
+const CHASE_FOV: f32 = 0.95;
+const CHASE_PITCH: f32 = 0.52;
+/// Height of the visible area at the distance of the robot.
+const CHASE_HEIGHT: f32 = 4.6;
+/// The camera looks at a point in front of the robot.
+const CHASE_LEAD: f32 = 0.7;
+/// Higher values make the camera catch up faster.
+const CHASE_MOVE_RATE: f32 = 7.0;
+const CHASE_TURN_RATE: f32 = 4.5;
 
 #[derive(Component)]
 pub struct MainCamera;
 
+/// What the camera does while the turn runs.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    #[default]
+    Player,
+    /// The robot that plays its order.
+    Active,
+    /// The camera stays on the whole board.
+    Nobody,
+}
+
+impl Follow {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Player => "votre robot",
+            Self::Active => "robot actif",
+            Self::Nobody => "plateau",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Player => Self::Active,
+            Self::Active => Self::Nobody,
+            Self::Nobody => Self::Player,
+        }
+    }
+}
+
 #[derive(Resource)]
-struct ViewState {
+struct BoardView {
     tilted: bool,
     angle: f32,
+}
+
+/// Position of the camera behind the robot that it follows.
+#[derive(Resource, Default)]
+pub struct Chase {
+    /// 0 in the board view, 1 behind the robot.
+    progress: f32,
+    focus: Vec3,
+    yaw: f32,
+    flying_in: bool,
+}
+
+impl Chase {
+    /// The turn waits until the camera is behind the robot.
+    pub fn is_flying_in(&self) -> bool {
+        self.flying_in
+    }
+
+    pub fn is_close(&self) -> bool {
+        self.progress > 0.0
+    }
 }
 
 pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ViewState {
+        app.insert_resource(BoardView {
             tilted: false,
             angle: FRAC_PI_2,
         })
-        .add_systems(Startup, spawn_camera)
-        .add_systems(Update, (toggle_view, frame_board).chain());
+        .init_resource::<Follow>()
+        .init_resource::<Chase>()
+        .add_systems(Startup, spawn_cameras)
+        .add_systems(
+            Update,
+            (handle_keys, tilt_board_view, chase_robot, place_camera)
+                .chain()
+                .after(AnimateTurn),
+        );
     }
 }
 
-fn spawn_camera(mut commands: Commands) {
+fn spawn_cameras(mut commands: Commands) {
     commands.spawn((
         MainCamera,
         Camera3d::default(),
-        Projection::Orthographic(OrthographicProjection::default_3d()),
+        Projection::Perspective(PerspectiveProjection::default()),
+    ));
+    // The scene only fills the area that the panels leave free, so the
+    // interface needs its own camera on the whole window.
+    commands.spawn((
+        Camera2d,
+        Camera {
+            order: 1,
+            clear_color: ClearColorConfig::None,
+            ..default()
+        },
+        IsDefaultUiCamera,
     ));
 }
 
-fn toggle_view(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view: ResMut<ViewState>) {
+fn handle_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut view: ResMut<BoardView>,
+    mut follow: ResMut<Follow>,
+) {
     if keys.just_pressed(KeyCode::KeyC) {
         view.tilted = !view.tilted;
     }
+    if keys.just_pressed(KeyCode::KeyV) {
+        *follow = follow.next();
+    }
+}
+
+fn tilt_board_view(time: Res<Time>, mut view: ResMut<BoardView>) {
     let target = if view.tilted { TILTED_ANGLE } else { FRAC_PI_2 };
     if view.angle != target {
-        view.angle = view
-            .angle
-            .lerp(target, 1.0 - (-8.0 * time.delta_secs()).exp());
+        view.angle = view.angle.lerp(target, catch_up(8.0, time.delta_secs()));
         if (view.angle - target).abs() < 0.001 {
             view.angle = target;
         }
     }
 }
 
-/// Centers the board in the area that the interface leaves free.
-fn frame_board(
-    view: Res<ViewState>,
+/// Part of the remaining distance to cover, whatever the frame rate.
+fn catch_up(rate: f32, seconds: f32) -> f32 {
+    1.0 - (-rate * seconds).exp()
+}
+
+/// Shortest equivalent of an angle, between -PI and PI.
+fn wrap(angle: f32) -> f32 {
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+fn chase_robot(
+    time: Res<Time>,
+    phase: Res<State<Phase>>,
+    follow: Res<Follow>,
+    dashboard: Res<Dashboard>,
+    models: Query<(&RobotModel, &Transform), Without<MainCamera>>,
+    mut chase: ResMut<Chase>,
+) {
+    let seconds = time.delta_secs();
+    let close = *phase.get() == Phase::Running && *follow != Follow::Nobody;
+    let robot = match *follow {
+        Follow::Active => dashboard.active_robot.unwrap_or(PLAYER),
+        _ => PLAYER,
+    };
+    if close && let Some((_, model)) = models.iter().find(|(model, _)| model.0 == robot) {
+        let forward = model.rotation * Vec3::NEG_Z;
+        let yaw = (-forward.x).atan2(-forward.z);
+        // A robot that falls goes down, but the camera stays above the board.
+        let place = model.translation.with_y(0.0);
+        if chase.progress == 0.0 {
+            chase.focus = place;
+            chase.yaw = yaw;
+        }
+        let focus = chase.focus.lerp(place, catch_up(CHASE_MOVE_RATE, seconds));
+        chase.focus = focus;
+        let turn = wrap(yaw - chase.yaw) * catch_up(CHASE_TURN_RATE, seconds);
+        chase.yaw = wrap(chase.yaw + turn);
+    }
+    let step = seconds / FLIGHT;
+    chase.progress = (chase.progress + if close { step } else { -step }).clamp(0.0, 1.0);
+    chase.flying_in = close && chase.progress < 1.0;
+}
+
+/// Blends the board view and the chase view.
+fn place_camera(
+    view: Res<BoardView>,
+    chase: Res<Chase>,
     session: Res<Session>,
     window: Single<&Window>,
-    camera: Single<(&mut Transform, &mut Projection), With<MainCamera>>,
+    camera: Single<(&mut Camera, &mut Transform, &mut Projection), With<MainCamera>>,
 ) {
-    let board = session.game.board();
-    let size = Vec2::new(board.width() as f32, board.height() as f32);
-    let available = Vec2::new(
+    let free = Vec2::new(
         (window.width() - RIGHT_WIDTH).max(100.0),
         (window.height() - BOTTOM_HEIGHT).max(100.0),
     );
-    // Scene units per pixel, with a margin of half a cell.
-    let scale = ((size + 1.0) / available).max_element();
+    let (mut camera, mut pose, mut projection) = camera.into_inner();
+    let window_size = window.physical_size();
+    if window_size.min_element() == 0 {
+        return;
+    }
+    let viewport_size = (free * window.scale_factor()).as_uvec2().min(window_size);
+    if camera.viewport.as_ref().map(|v| v.physical_size) != Some(viewport_size) {
+        camera.viewport = Some(Viewport {
+            physical_size: viewport_size,
+            ..default()
+        });
+    }
 
-    let (mut pose, mut projection) = camera.into_inner();
-    let rotation = Quat::from_rotation_x(-view.angle);
-    let center = Vec3::new((size.x - 1.0) / 2.0, 0.0, (size.y - 1.0) / 2.0);
-    let shift = Vec3::new(RIGHT_WIDTH, -BOTTOM_HEIGHT, 0.0) / 2.0 * scale;
-    pose.rotation = rotation;
-    pose.translation = center + rotation * (shift + Vec3::Z * DISTANCE);
-    if let Projection::Orthographic(ortho) = &mut *projection {
-        ortho.scaling_mode = ScalingMode::FixedVertical {
-            viewport_height: window.height() * scale,
-        };
+    let board = session.game.board();
+    let size = Vec2::new(board.width() as f32, board.height() as f32);
+    // Scene units per pixel, with a margin of half a cell.
+    let scale = ((size + 1.0) / free).max_element();
+    let board_height = free.y * scale;
+    let board_center = Vec3::new(size.x - 1.0, 0.0, size.y - 1.0) / 2.0;
+
+    let t = chase.progress;
+    let blend = t * t * (3.0 - 2.0 * t);
+    let yaw = Quat::from_rotation_y(chase.yaw);
+    let chase_focus = chase.focus + yaw * Vec3::NEG_Z * CHASE_LEAD;
+    let focus = board_center.lerp(chase_focus, blend);
+    let pitch = view.angle.lerp(CHASE_PITCH, blend);
+    let fov = BOARD_FOV.lerp(CHASE_FOV, blend);
+    // A constant zoom speed needs a geometric blend.
+    let height = board_height * (CHASE_HEIGHT / board_height).powf(blend);
+    let distance = height / (2.0 * (fov / 2.0).tan());
+    pose.rotation = Quat::from_rotation_y(chase.yaw * blend) * Quat::from_rotation_x(-pitch);
+    pose.translation = focus + pose.rotation * Vec3::Z * distance;
+    if let Projection::Perspective(perspective) = &mut *projection {
+        perspective.fov = fov;
     }
 }

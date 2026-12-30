@@ -163,6 +163,8 @@ fn spawn_cell(builder: &mut Builder, board: &Board, cell: Cell) {
             );
             builder.commands.spawn((
                 SceneLabel(center),
+                // Under the panels.
+                GlobalZIndex(-1),
                 Text::new((numero + 1).to_string()),
                 TextFont::from_font_size(26.0),
                 TextColor(Color::WHITE),
@@ -294,12 +296,14 @@ fn place_labels(
         let covered = models
             .iter()
             .any(|model| model.translation.distance(label.0) < 0.6);
-        visibility.set_if_neq(if covered {
+        // There is no point on the screen when the label is behind the camera.
+        let point = camera.world_to_viewport(pose, label.0).ok();
+        visibility.set_if_neq(if covered || point.is_none() {
             Visibility::Hidden
         } else {
             Visibility::Inherited
         });
-        if let Ok(point) = camera.world_to_viewport(pose, label.0) {
+        if let Some(point) = point {
             let corner = point - size.size() * size.inverse_scale_factor() / 2.0;
             node.left = px(corner.x);
             node.top = px(corner.y);

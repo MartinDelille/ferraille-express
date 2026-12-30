@@ -5,6 +5,7 @@ use bevy::ui_widgets::{Activate, Button};
 use rules::{BREAKDOWN_THRESHOLD, Order, STEPS};
 
 use crate::animation::Dashboard;
+use crate::camera::Follow;
 use crate::session::{NAMES, NewGame, PLAYER, Phase, Session, TurnPlayed, color};
 
 pub const RIGHT_WIDTH: f32 = 320.0;
@@ -48,10 +49,13 @@ impl Plugin for InterfacePlugin {
                     .run_if(
                         resource_changed::<Session>
                             .or_eager(resource_changed::<Dashboard>)
+                            .or_eager(resource_changed::<Follow>)
                             .or_eager(state_changed::<Phase>),
                     )
                     // Before the whole UI pipeline, so that new nodes are drawn at once.
-                    .before(bevy::ui::UiSystems::Prepare),
+                    .before(bevy::ui::UiSystems::Prepare)
+                    // Bevy does not order this set after `Prepare`.
+                    .before(bevy::ui::UiSystems::Stack),
             );
     }
 }
@@ -164,6 +168,7 @@ fn build_panels(
     old_panels: Query<Entity, With<PanelRoot>>,
     session: Res<Session>,
     dashboard: Res<Dashboard>,
+    follow: Res<Follow>,
     phase: Res<State<Phase>>,
     next_phase: Res<NextState<Phase>>,
 ) {
@@ -192,7 +197,7 @@ fn build_panels(
             },
             BackgroundColor(BACKGROUND),
         ))
-        .with_children(|p| race_panel(p, &session, &dashboard));
+        .with_children(|p| race_panel(p, &session, &dashboard, *follow));
     commands
         .spawn((
             PanelRoot,
@@ -217,7 +222,12 @@ fn build_panels(
         });
 }
 
-fn race_panel(parent: &mut ChildSpawnerCommands, session: &Session, dashboard: &Dashboard) {
+fn race_panel(
+    parent: &mut ChildSpawnerCommands,
+    session: &Session,
+    dashboard: &Dashboard,
+    follow: Follow,
+) {
     parent.spawn(text("Ferraille Express", 24.0, ACCENT));
     parent.spawn(text(format!("Tour {}", dashboard.turn), 16.0, MUTED));
     let total = session.game.board().beacons().len();
@@ -263,7 +273,14 @@ fn race_panel(parent: &mut ChildSpawnerCommands, session: &Session, dashboard: &
             margin: UiRect::top(auto()),
             ..default()
         })
-        .with_child(text("C : incliner la vue", 13.0, MUTED));
+        .with_child(text(
+            format!(
+                "C : incliner le plateau\nV : caméra pendant le tour ({})",
+                follow.name()
+            ),
+            13.0,
+            MUTED,
+        ));
 }
 
 fn row() -> Node {
