@@ -11,6 +11,8 @@ use crate::layout::Layout;
 use crate::scene::RobotModel;
 use crate::session::{PLAYER, Phase, Session};
 
+/// Speed factor of the fast turns.
+const FAST_FORWARD: f32 = 4.0;
 const TILTED_ANGLE: f32 = 0.85;
 /// Seconds to fly between the board view and the chase view.
 const FLIGHT: f32 = 0.9;
@@ -19,12 +21,17 @@ const FLIGHT: f32 = 0.9;
 /// they compile.
 const BOARD_FOV: f32 = 0.12;
 
-const CHASE_FOV: f32 = 0.95;
-const CHASE_PITCH: f32 = 0.52;
+/// Seconds to glide from one robot to the next.
+const GLIDE: f32 = 1.1;
+
+/// A wide angle close to the ground gives a strong perspective.
+const CHASE_FOV: f32 = 1.15;
+const CHASE_PITCH: f32 = 0.33;
 /// Height of the visible area at the distance of the robot.
-const CHASE_HEIGHT: f32 = 4.6;
+const CHASE_HEIGHT: f32 = 4.3;
 /// The camera looks at a point in front of the robot.
 const CHASE_LEAD: f32 = 0.7;
+const CHASE_AIM_HEIGHT: f32 = 0.35;
 /// Higher values make the camera catch up faster.
 const CHASE_MOVE_RATE: f32 = 7.0;
 const CHASE_TURN_RATE: f32 = 4.5;
@@ -70,6 +77,17 @@ pub struct ViewSettings {
     pub fast: bool,
 }
 
+impl ViewSettings {
+    /// Speed factor of the turn and of the camera.
+    pub fn speed(&self, keys: &ButtonInput<KeyCode>) -> f32 {
+        if self.fast || keys.pressed(KeyCode::Space) {
+            FAST_FORWARD
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Current angle of the board view.
 #[derive(Resource)]
 struct BoardAngle(f32);
@@ -82,12 +100,22 @@ pub struct Chase {
     focus: Vec3,
     yaw: f32,
     flying_in: bool,
+    /// The robot that the camera follows.
+    robot: usize,
+    glide: Option<Glide>,
+}
+
+/// Move of the camera from one robot to the next.
+struct Glide {
+    progress: f32,
+    focus: Vec3,
+    yaw: f32,
 }
 
 impl Chase {
     /// The turn waits until the camera is behind the robot.
-    pub fn is_flying_in(&self) -> bool {
-        self.flying_in
+    pub fn is_on_the_way(&self) -> bool {
+        self.flying_in || self.glide.is_some()
     }
 
     pub fn is_close(&self) -> bool {
@@ -155,6 +183,11 @@ fn catch_up(rate: f32, seconds: f32) -> f32 {
     1.0 - (-rate * seconds).exp()
 }
 
+/// Slow start and slow end, for a progress between 0 and 1.
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Shortest equivalent of an angle, between -PI and PI.
 fn wrap(angle: f32) -> f32 {
     (angle + PI).rem_euclid(TAU) - PI
@@ -162,13 +195,14 @@ fn wrap(angle: f32) -> f32 {
 
 fn chase_robot(
     time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
     phase: Res<State<Phase>>,
     view: Res<ViewSettings>,
     dashboard: Res<Dashboard>,
     models: Query<(&RobotModel, &Transform), Without<MainCamera>>,
     mut chase: ResMut<Chase>,
 ) {
-    let seconds = time.delta_secs();
+    let seconds = time.delta_secs() * view.speed(&keys);
     let close = *phase.get() == Phase::Running && view.follow != Follow::Nobody;
     let robot = match view.follow {
         Follow::Active => dashboard.active_robot.unwrap_or(PLAYER),
@@ -182,11 +216,32 @@ fn chase_robot(
         if chase.progress == 0.0 {
             chase.focus = place;
             chase.yaw = yaw;
+            chase.robot = robot;
         }
-        let focus = chase.focus.lerp(place, catch_up(CHASE_MOVE_RATE, seconds));
-        chase.focus = focus;
-        let turn = wrap(yaw - chase.yaw) * catch_up(CHASE_TURN_RATE, seconds);
-        chase.yaw = wrap(chase.yaw + turn);
+        if chase.robot != robot {
+            chase.robot = robot;
+            chase.glide = Some(Glide {
+                progress: 0.0,
+                focus: chase.focus,
+                yaw: chase.yaw,
+            });
+        }
+        if let Some(mut glide) = chase.glide.take() {
+            glide.progress = (glide.progress + seconds / GLIDE).min(1.0);
+            let blend = smooth(glide.progress);
+            chase.focus = glide.focus.lerp(place, blend);
+            chase.yaw = wrap(glide.yaw + wrap(yaw - glide.yaw) * blend);
+            if glide.progress < 1.0 {
+                chase.glide = Some(glide);
+            }
+        } else {
+            let focus = chase.focus.lerp(place, catch_up(CHASE_MOVE_RATE, seconds));
+            chase.focus = focus;
+            let turn = wrap(yaw - chase.yaw) * catch_up(CHASE_TURN_RATE, seconds);
+            chase.yaw = wrap(chase.yaw + turn);
+        }
+    } else {
+        chase.glide = None;
     }
     let step = seconds / FLIGHT;
     chase.progress = (chase.progress + if close { step } else { -step }).clamp(0.0, 1.0);
@@ -230,10 +285,9 @@ fn place_camera(
     let board_height = layout.board.height() / layout.cell;
     let board_center = Vec3::new(size.x - 1.0, 0.0, size.y - 1.0) / 2.0;
 
-    let t = chase.progress;
-    let blend = t * t * (3.0 - 2.0 * t);
+    let blend = smooth(chase.progress);
     let yaw = Quat::from_rotation_y(chase.yaw);
-    let chase_focus = chase.focus + yaw * Vec3::NEG_Z * CHASE_LEAD;
+    let chase_focus = chase.focus + yaw * Vec3::NEG_Z * CHASE_LEAD + Vec3::Y * CHASE_AIM_HEIGHT;
     let focus = board_center.lerp(chase_focus, blend);
     let pitch = angle.0.lerp(CHASE_PITCH, blend);
     let fov = BOARD_FOV.lerp(CHASE_FOV, blend);

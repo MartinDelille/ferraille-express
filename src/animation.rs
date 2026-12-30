@@ -9,8 +9,6 @@ use crate::camera::{Chase, ViewSettings};
 use crate::scene::{RobotModel, orientation, pose, position};
 use crate::session::{NAMES, NewGame, Phase, Session, TurnPlayed};
 
-/// Speed factor of the fast turns.
-const FAST_FORWARD: f32 = 4.0;
 /// Speed factor when the camera follows a robot: a close view looks faster.
 const CLOSE_SPEED: f32 = 0.7;
 const LOG_LINES: usize = 9;
@@ -153,7 +151,7 @@ fn animate(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if chase.is_flying_in() {
+    if chase.is_on_the_way() {
         return;
     }
     if playback.current.is_none() {
@@ -200,10 +198,8 @@ fn animate(
     let Some(current) = &mut playback.current else {
         return;
     };
-    let mut speed = if chase.is_close() { CLOSE_SPEED } else { 1.0 };
-    if view.fast || keys.pressed(KeyCode::Space) {
-        speed *= FAST_FORWARD;
-    }
+    let close = if chase.is_close() { CLOSE_SPEED } else { 1.0 };
+    let speed = close * view.speed(&keys);
     current.elapsed += time.delta_secs() * speed;
     let progress = (current.elapsed / current.duration).min(1.0);
     for (model, mut transform) in &mut models {
