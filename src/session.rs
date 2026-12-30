@@ -1,9 +1,9 @@
 //! The current game and the program that the player prepares.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use bevy::prelude::*;
 use rules::{Board, Game, GameEvent, Order, Program, STEPS, bot};
+// The standard clock panics on the web. Elsewhere, this is the standard clock.
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// The player is always the first robot.
 pub const PLAYER: usize = 0;

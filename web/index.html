@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferraille Express</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #121419; }
+  canvas { display: block; outline: none; }
+  #status {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    color: #fa9e1f; font: 20px sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="status">Chargement de Ferraille Express…</div>
+<script type="module">
+  import init from "./ferraille-express.js";
+  const status = document.getElementById("status");
+  try {
+    await init();
+    status.remove();
+  } catch (error) {
+    // winit leaves its start function with an exception that is not a failure.
+    if (String(error).includes("Using exceptions for control flow")) {
+      status.remove();
+    } else {
+      status.textContent = "Le jeu ne peut pas démarrer dans ce navigateur.";
+      throw error;
+    }
+  }
+</script>
+</body>
+</html>

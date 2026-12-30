@@ -14,6 +14,8 @@ fn main() {
             primary_window: Some(Window {
                 title: "Ferraille Express".into(),
                 resolution: (1280, 860).into(),
+                // On the web, fill the page. Other platforms ignore this.
+                fit_canvas_to_parent: true,
                 ..default()
             }),
             ..default()

@@ -9,6 +9,7 @@ edition = "2024"
 [dependencies]
 bevy = "0.20.1"
 rules = { path = "crates/rules" }
+web-time = "1.1.0"
 
 # Some optimization in dev mode: Bevy and the bots are too slow without it.
 [profile.dev]
@@ -16,3 +17,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Web build: a small file matters more than speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = "debuginfo"
