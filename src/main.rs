@@ -3,6 +3,7 @@
 mod animation;
 mod camera;
 mod interface;
+mod layout;
 mod scene;
 mod session;
 
@@ -22,6 +23,7 @@ fn main() {
         }))
         .add_plugins((
             session::SessionPlugin,
+            layout::LayoutPlugin,
             scene::ScenePlugin,
             camera::CameraPlugin,
             animation::AnimationPlugin,

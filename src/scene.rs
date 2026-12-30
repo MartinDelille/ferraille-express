@@ -4,6 +4,7 @@ use bevy::prelude::*;
 use rules::{Board, Cell, Direction, Robot, Terrain};
 
 use crate::camera::MainCamera;
+use crate::layout::Layout;
 use crate::session::{PLAYER, Session, color};
 
 /// Index of the robot in the game.
@@ -20,6 +21,7 @@ impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClearColor(Color::srgb(0.07, 0.08, 0.10)))
             .add_systems(Startup, (spawn_lights, spawn_board, spawn_robots))
+            .add_systems(Update, resize_labels.run_if(resource_changed::<Layout>))
             .add_systems(PostUpdate, place_labels.after(TransformSystems::Propagate));
     }
 }
@@ -168,7 +170,10 @@ fn spawn_cell(builder: &mut Builder, board: &Board, cell: Cell) {
                 Text::new((numero + 1).to_string()),
                 TextFont::from_font_size(26.0),
                 TextColor(Color::WHITE),
-                TextShadow::default(),
+                TextShadow {
+                    offset: Vec2::splat(1.5),
+                    ..default()
+                },
                 Node {
                     position_type: PositionType::Absolute,
                     ..default()
@@ -282,6 +287,12 @@ fn spawn_robots(
                     parent.spawn(part);
                 }
             });
+    }
+}
+
+fn resize_labels(layout: Res<Layout>, mut labels: Query<&mut TextFont, With<SceneLabel>>) {
+    for mut font in &mut labels {
+        *font = TextFont::from_font_size((layout.cell * 0.55).clamp(12.0, 28.0));
     }
 }
 

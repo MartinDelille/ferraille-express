@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use bevy::prelude::*;
 use rules::{Cell, GameEvent, Program, Robot, STEPS};
 
-use crate::camera::Chase;
+use crate::camera::{Chase, ViewSettings};
 use crate::scene::{RobotModel, orientation, pose, position};
 use crate::session::{NAMES, NewGame, Phase, Session, TurnPlayed};
 
-/// Speed factor while the player holds the space bar.
+/// Speed factor of the fast turns.
 const FAST_FORWARD: f32 = 4.0;
 /// Speed factor when the camera follows a robot: a close view looks faster.
 const CLOSE_SPEED: f32 = 0.7;
@@ -23,7 +23,7 @@ pub struct Dashboard {
     pub priority: usize,
     pub turn: usize,
     pub step: Option<usize>,
-    /// The robot that the last event is about.
+    /// The robot that moves, or the last one that moved.
     pub active_robot: Option<usize>,
     pub program: Program,
     pub log: VecDeque<String>,
@@ -114,6 +114,11 @@ fn load_turn(
     for turn in turns.read() {
         dashboard.program = turn.program;
         dashboard.log.clear();
+        // The camera flies to the first robot that plays, before the turn starts.
+        dashboard.active_robot = turn
+            .events
+            .iter()
+            .find_map(|event| active_robot(event, None));
         playback.queue.extend(turn.events.iter().cloned());
     }
 }
@@ -139,6 +144,7 @@ fn animate(
     keys: Res<ButtonInput<KeyCode>>,
     session: Res<Session>,
     chase: Res<Chase>,
+    view: Res<ViewSettings>,
     mut dashboard: ResMut<Dashboard>,
     mut playback: ResMut<Playback>,
     mut phase: ResMut<NextState<Phase>>,
@@ -195,7 +201,7 @@ fn animate(
         return;
     };
     let mut speed = if chase.is_close() { CLOSE_SPEED } else { 1.0 };
-    if keys.pressed(KeyCode::Space) {
+    if view.fast || keys.pressed(KeyCode::Space) {
         speed *= FAST_FORWARD;
     }
     current.elapsed += time.delta_secs() * speed;
@@ -269,16 +275,25 @@ fn apply_motion(
     }
 }
 
+/// The robot to watch during an event.
+fn active_robot(event: &GameEvent, current: Option<usize>) -> Option<usize> {
+    match event {
+        GameEvent::OrderPlayed { robot, .. }
+        | GameEvent::Fall { robot }
+        | GameEvent::Beacon { robot, .. }
+        | GameEvent::Respawn { robot, .. }
+        | GameEvent::Victory { robot } => Some(*robot),
+        // Conveyors move several robots at once: change only if necessary.
+        GameEvent::Conveyor(cells) if !cells.iter().any(|(r, _)| Some(*r) == current) => {
+            cells.first().map(|(robot, _)| *robot).or(current)
+        }
+        _ => current,
+    }
+}
+
 /// Updates the dashboard and the log at the start of an event.
 fn record(dashboard: &mut Dashboard, event: &GameEvent) {
-    if let GameEvent::OrderPlayed { robot, .. }
-    | GameEvent::Fall { robot }
-    | GameEvent::Beacon { robot, .. }
-    | GameEvent::Respawn { robot, .. }
-    | GameEvent::Victory { robot } = event
-    {
-        dashboard.active_robot = Some(*robot);
-    }
+    dashboard.active_robot = active_robot(event, dashboard.active_robot);
     match event {
         GameEvent::Step(step) => {
             dashboard.step = Some(*step);
@@ -326,5 +341,26 @@ fn record(dashboard: &mut Dashboard, event: &GameEvent) {
         | GameEvent::Rotation { .. }
         | GameEvent::Conveyor(_)
         | GameEvent::Lasers(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_watches_the_robot_that_moves() {
+        let cell = Cell { x: 0, y: 0 };
+        let order = GameEvent::OrderPlayed {
+            robot: 2,
+            order: rules::Order::Nudge,
+        };
+        assert_eq!(active_robot(&order, Some(0)), Some(2));
+        // A pushed robot does not take the camera from the robot that pushes.
+        let push = GameEvent::Move(vec![(2, cell), (1, cell)]);
+        assert_eq!(active_robot(&push, Some(2)), Some(2));
+        let conveyor = GameEvent::Conveyor(vec![(1, cell), (3, cell)]);
+        assert_eq!(active_robot(&conveyor, Some(3)), Some(3));
+        assert_eq!(active_robot(&conveyor, Some(0)), Some(1));
     }
 }

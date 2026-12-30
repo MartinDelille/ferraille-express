@@ -1,5 +1,5 @@
-//! Camera: whole board seen from above or tilted (C key), and a 3D view that
-//! follows a robot while the turn runs (V key).
+//! Camera: whole board seen from above or tilted, and a 3D view that follows a
+//! robot while the turn runs.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -7,7 +7,7 @@ use bevy::camera::Viewport;
 use bevy::prelude::*;
 
 use crate::animation::{AnimateTurn, Dashboard};
-use crate::interface::{BOTTOM_HEIGHT, RIGHT_WIDTH};
+use crate::layout::Layout;
 use crate::scene::RobotModel;
 use crate::session::{PLAYER, Phase, Session};
 
@@ -33,12 +33,12 @@ const CHASE_TURN_RATE: f32 = 4.5;
 pub struct MainCamera;
 
 /// What the camera does while the turn runs.
-#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Follow {
+    /// The robot that moves.
     #[default]
-    Player,
-    /// The robot that plays its order.
     Active,
+    Player,
     /// The camera stays on the whole board.
     Nobody,
 }
@@ -52,20 +52,27 @@ impl Follow {
         }
     }
 
-    fn next(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
-            Self::Player => Self::Active,
-            Self::Active => Self::Nobody,
-            Self::Nobody => Self::Player,
+            Self::Active => Self::Player,
+            Self::Player => Self::Nobody,
+            Self::Nobody => Self::Active,
         }
     }
 }
 
-#[derive(Resource)]
-struct BoardView {
-    tilted: bool,
-    angle: f32,
+/// What the player chooses with the C and V keys or with the buttons.
+#[derive(Resource, Default)]
+pub struct ViewSettings {
+    pub tilted: bool,
+    pub follow: Follow,
+    /// Fast turns. The space bar does the same while it is held.
+    pub fast: bool,
 }
+
+/// Current angle of the board view.
+#[derive(Resource)]
+struct BoardAngle(f32);
 
 /// Position of the camera behind the robot that it follows.
 #[derive(Resource, Default)]
@@ -92,19 +99,16 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(BoardView {
-            tilted: false,
-            angle: FRAC_PI_2,
-        })
-        .init_resource::<Follow>()
-        .init_resource::<Chase>()
-        .add_systems(Startup, spawn_cameras)
-        .add_systems(
-            Update,
-            (handle_keys, tilt_board_view, chase_robot, place_camera)
-                .chain()
-                .after(AnimateTurn),
-        );
+        app.insert_resource(BoardAngle(FRAC_PI_2))
+            .init_resource::<ViewSettings>()
+            .init_resource::<Chase>()
+            .add_systems(Startup, spawn_cameras)
+            .add_systems(
+                Update,
+                (handle_keys, tilt_board_view, chase_robot, place_camera)
+                    .chain()
+                    .after(AnimateTurn),
+            );
     }
 }
 
@@ -127,25 +131,21 @@ fn spawn_cameras(mut commands: Commands) {
     ));
 }
 
-fn handle_keys(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut view: ResMut<BoardView>,
-    mut follow: ResMut<Follow>,
-) {
+fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut view: ResMut<ViewSettings>) {
     if keys.just_pressed(KeyCode::KeyC) {
         view.tilted = !view.tilted;
     }
     if keys.just_pressed(KeyCode::KeyV) {
-        *follow = follow.next();
+        view.follow = view.follow.next();
     }
 }
 
-fn tilt_board_view(time: Res<Time>, mut view: ResMut<BoardView>) {
+fn tilt_board_view(time: Res<Time>, view: Res<ViewSettings>, mut angle: ResMut<BoardAngle>) {
     let target = if view.tilted { TILTED_ANGLE } else { FRAC_PI_2 };
-    if view.angle != target {
-        view.angle = view.angle.lerp(target, catch_up(8.0, time.delta_secs()));
-        if (view.angle - target).abs() < 0.001 {
-            view.angle = target;
+    if angle.0 != target {
+        angle.0 = angle.0.lerp(target, catch_up(8.0, time.delta_secs()));
+        if (angle.0 - target).abs() < 0.001 {
+            angle.0 = target;
         }
     }
 }
@@ -163,14 +163,14 @@ fn wrap(angle: f32) -> f32 {
 fn chase_robot(
     time: Res<Time>,
     phase: Res<State<Phase>>,
-    follow: Res<Follow>,
+    view: Res<ViewSettings>,
     dashboard: Res<Dashboard>,
     models: Query<(&RobotModel, &Transform), Without<MainCamera>>,
     mut chase: ResMut<Chase>,
 ) {
     let seconds = time.delta_secs();
-    let close = *phase.get() == Phase::Running && *follow != Follow::Nobody;
-    let robot = match *follow {
+    let close = *phase.get() == Phase::Running && view.follow != Follow::Nobody;
+    let robot = match view.follow {
         Follow::Active => dashboard.active_robot.unwrap_or(PLAYER),
         _ => PLAYER,
     };
@@ -195,34 +195,39 @@ fn chase_robot(
 
 /// Blends the board view and the chase view.
 fn place_camera(
-    view: Res<BoardView>,
+    angle: Res<BoardAngle>,
     chase: Res<Chase>,
+    layout: Res<Layout>,
     session: Res<Session>,
     window: Single<&Window>,
     camera: Single<(&mut Camera, &mut Transform, &mut Projection), With<MainCamera>>,
 ) {
-    let free = Vec2::new(
-        (window.width() - RIGHT_WIDTH).max(100.0),
-        (window.height() - BOTTOM_HEIGHT).max(100.0),
-    );
     let (mut camera, mut pose, mut projection) = camera.into_inner();
     let window_size = window.physical_size();
     if window_size.min_element() == 0 {
         return;
     }
-    let viewport_size = (free * window.scale_factor()).as_uvec2().min(window_size);
-    if camera.viewport.as_ref().map(|v| v.physical_size) != Some(viewport_size) {
+    let corner = |point: Vec2| (point * window.scale_factor()).round().as_uvec2();
+    // The viewport must stay in the window, even while the window shrinks.
+    let start = corner(layout.board.min).min(window_size - 1);
+    let end = corner(layout.board.max).clamp(start + 1, window_size);
+    let area = (start, end - start);
+    if camera
+        .viewport
+        .as_ref()
+        .map(|v| (v.physical_position, v.physical_size))
+        != Some(area)
+    {
         camera.viewport = Some(Viewport {
-            physical_size: viewport_size,
+            physical_position: area.0,
+            physical_size: area.1,
             ..default()
         });
     }
 
     let board = session.game.board();
     let size = Vec2::new(board.width() as f32, board.height() as f32);
-    // Scene units per pixel, with a margin of half a cell.
-    let scale = ((size + 1.0) / free).max_element();
-    let board_height = free.y * scale;
+    let board_height = layout.board.height() / layout.cell;
     let board_center = Vec3::new(size.x - 1.0, 0.0, size.y - 1.0) / 2.0;
 
     let t = chase.progress;
@@ -230,7 +235,7 @@ fn place_camera(
     let yaw = Quat::from_rotation_y(chase.yaw);
     let chase_focus = chase.focus + yaw * Vec3::NEG_Z * CHASE_LEAD;
     let focus = board_center.lerp(chase_focus, blend);
-    let pitch = view.angle.lerp(CHASE_PITCH, blend);
+    let pitch = angle.0.lerp(CHASE_PITCH, blend);
     let fov = BOARD_FOV.lerp(CHASE_FOV, blend);
     // A constant zoom speed needs a geometric blend.
     let height = board_height * (CHASE_HEIGHT / board_height).powf(blend);
