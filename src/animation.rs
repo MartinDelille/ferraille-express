@@ -3,14 +3,16 @@
 use std::collections::VecDeque;
 
 use bevy::prelude::*;
-use rules::{Cell, GameEvent, Program, Robot, STEPS};
+use rules::{GameEvent, MAX_DAMAGE, Program, Robot, STEPS, Shot};
 
 use crate::camera::{Chase, ViewSettings};
 use crate::scene::{RobotModel, orientation, pose, position};
-use crate::session::{NAMES, NewGame, Phase, Session, TurnPlayed};
+use crate::session::{self, NAMES, NewGame, Phase, Session, TurnPlayed};
 
 /// Speed factor when the camera follows a robot: a close view looks faster.
 const CLOSE_SPEED: f32 = 0.7;
+/// Height of the barrel of a robot.
+pub const BEAM_HEIGHT: f32 = 0.30;
 const LOG_LINES: usize = 9;
 
 /// What the interface shows. During the animation, the game is already one
@@ -127,10 +129,10 @@ fn duration(event: &GameEvent) -> f32 {
         GameEvent::OrderPlayed { .. } => 0.25,
         GameEvent::Move(_) | GameEvent::Rotation { .. } => 0.28,
         GameEvent::Conveyor(_) | GameEvent::Respawn { .. } => 0.40,
-        GameEvent::Lasers(_) | GameEvent::Fall { .. } => 0.55,
+        GameEvent::Lasers(_) | GameEvent::Fall { .. } | GameEvent::Destroyed { .. } => 0.55,
         GameEvent::Blocked { .. } => 0.20,
         GameEvent::Beacon { .. } | GameEvent::Victory { .. } => 0.60,
-        GameEvent::BrokenStep { .. } | GameEvent::Breakdown { .. } => 0.45,
+        GameEvent::ShutDown { .. } => 0.45,
         GameEvent::Damage { .. } | GameEvent::Repair { .. } => 0.25,
     }
 }
@@ -167,22 +169,6 @@ fn animate(
             return;
         };
         record(&mut dashboard, &event);
-        if let GameEvent::Lasers(shots) = &event {
-            for &(start, end) in shots {
-                commands.spawn((
-                    Beam,
-                    Mesh3d(meshes.add(beam_shape(start, end))),
-                    MeshMaterial3d(materials.add(StandardMaterial {
-                        base_color: Color::srgb(1.0, 0.25, 0.20),
-                        unlit: true,
-                        ..default()
-                    })),
-                    Transform::from_translation(
-                        (position(start) + position(end)) / 2.0 + Vec3::Y * 0.30,
-                    ),
-                ));
-            }
-        }
         let mut starts = vec![Transform::IDENTITY; dashboard.robots.len()];
         for (model, transform) in &models {
             starts[model.0] = *transform;
@@ -193,11 +179,32 @@ fn animate(
             elapsed: 0.0,
             starts,
         });
+        // The camera first moves to the robot of this event, if it changes.
+        return;
     }
 
     let Some(current) = &mut playback.current else {
         return;
     };
+    if let (GameEvent::Lasers(shots), 0.0) = (&current.event, current.elapsed) {
+        for shot in shots {
+            let tint = shot
+                .shooter
+                .map_or(Color::srgb(1.0, 0.25, 0.20), session::color);
+            commands.spawn((
+                Beam,
+                Mesh3d(meshes.add(beam_shape(shot))),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: tint,
+                    unlit: true,
+                    ..default()
+                })),
+                Transform::from_translation(
+                    (position(shot.start) + position(shot.end)) / 2.0 + Vec3::Y * BEAM_HEIGHT,
+                ),
+            ));
+        }
+    }
     let close = if chase.is_close() { CLOSE_SPEED } else { 1.0 };
     let speed = close * view.speed(&keys);
     current.elapsed += time.delta_secs() * speed;
@@ -219,7 +226,8 @@ fn animate(
     }
 }
 
-fn beam_shape(start: Cell, end: Cell) -> Cuboid {
+fn beam_shape(shot: &Shot) -> Cuboid {
+    let (start, end) = (shot.start, shot.end);
     let length = |a: i32, b: i32| {
         if a == b {
             0.08
@@ -263,7 +271,15 @@ fn apply_motion(
             transform.translation.y = -3.0 * progress * progress;
             transform.scale = Vec3::splat(1.0 - progress);
         }
-        GameEvent::Respawn { robot: r, cell } if *r == robot => {
+        GameEvent::Destroyed { robot: r } if *r == robot => {
+            // The robot spins, grows a little and disappears.
+            transform.rotation = start.rotation * Quat::from_rotation_y(progress * 9.0);
+            transform.scale = Vec3::splat((1.0 + progress) * (1.0 - progress * progress));
+            if progress >= 1.0 {
+                transform.rotation = start.rotation;
+            }
+        }
+        GameEvent::Respawn { robot: r, cell, .. } if *r == robot => {
             transform.translation = position(*cell);
             transform.scale = Vec3::splat(smooth);
         }
@@ -275,13 +291,23 @@ fn apply_motion(
 fn active_robot(event: &GameEvent, current: Option<usize>) -> Option<usize> {
     match event {
         GameEvent::OrderPlayed { robot, .. }
+        | GameEvent::ShutDown { robot }
         | GameEvent::Fall { robot }
+        | GameEvent::Destroyed { robot }
         | GameEvent::Beacon { robot, .. }
         | GameEvent::Respawn { robot, .. }
         | GameEvent::Victory { robot } => Some(*robot),
         // Conveyors move several robots at once: change only if necessary.
         GameEvent::Conveyor(cells) if !cells.iter().any(|(r, _)| Some(*r) == current) => {
             cells.first().map(|(robot, _)| *robot).or(current)
+        }
+        // From behind the robot that fires, the target is visible too.
+        GameEvent::Lasers(shots) => {
+            let hits = || shots.iter().filter(|shot| shot.target.is_some());
+            hits()
+                .find_map(|shot| shot.shooter)
+                .or_else(|| hits().find_map(|shot| shot.target))
+                .or(current)
         }
         _ => current,
     }
@@ -298,20 +324,20 @@ fn record(dashboard: &mut Dashboard, event: &GameEvent) {
         GameEvent::OrderPlayed { robot, order } => {
             dashboard.push_line(format!("{} : {}", NAMES[*robot], order.name()));
         }
-        GameEvent::BrokenStep { robot } => {
-            dashboard.push_line(format!("{} : étape en panne", NAMES[*robot]));
+        GameEvent::ShutDown { robot } => {
+            dashboard.robots[*robot].damage = 0;
+            dashboard.push_line(format!("{} est hors service et se répare", NAMES[*robot]));
         }
         GameEvent::Damage { robot, damage } => {
             dashboard.robots[*robot].damage = *damage;
-            dashboard.push_line(format!("{} prend 1 dégât", NAMES[*robot]));
-        }
-        GameEvent::Breakdown { robot, step } => {
-            dashboard.robots[*robot].damage = 0;
             dashboard.push_line(format!(
-                "{} : étape {} en panne au prochain tour",
-                NAMES[*robot],
-                step + 1
+                "{} touché : dégâts {damage}/{MAX_DAMAGE}",
+                NAMES[*robot]
             ));
+        }
+        GameEvent::Destroyed { robot } => {
+            dashboard.robots[*robot].active = false;
+            dashboard.push_line(format!("{} est détruit !", NAMES[*robot]));
         }
         GameEvent::Fall { robot } => {
             dashboard.robots[*robot].active = false;
@@ -325,8 +351,9 @@ fn record(dashboard: &mut Dashboard, event: &GameEvent) {
             dashboard.robots[*robot].beacons = *beacons;
             dashboard.push_line(format!("{} valide la balise {beacons}", NAMES[*robot]));
         }
-        GameEvent::Respawn { robot, .. } => {
+        GameEvent::Respawn { robot, damage, .. } => {
             dashboard.robots[*robot].active = true;
+            dashboard.robots[*robot].damage = *damage;
             dashboard.push_line(format!("{} revient en jeu", NAMES[*robot]));
         }
         GameEvent::Victory { robot } => {
@@ -343,6 +370,7 @@ fn record(dashboard: &mut Dashboard, event: &GameEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rules::Cell;
 
     #[test]
     fn camera_watches_the_robot_that_moves() {
@@ -358,5 +386,18 @@ mod tests {
         let conveyor = GameEvent::Conveyor(vec![(1, cell), (3, cell)]);
         assert_eq!(active_robot(&conveyor, Some(3)), Some(3));
         assert_eq!(active_robot(&conveyor, Some(0)), Some(1));
+        let shot = |shooter, target| Shot {
+            shooter,
+            start: cell,
+            end: cell,
+            target,
+        };
+        let board = shot(None, Some(1));
+        let robot = shot(Some(3), Some(2));
+        let miss = shot(Some(0), None);
+        let lasers = GameEvent::Lasers(vec![board, miss, robot]);
+        assert_eq!(active_robot(&lasers, Some(0)), Some(3));
+        let lasers = GameEvent::Lasers(vec![board, miss]);
+        assert_eq!(active_robot(&lasers, Some(0)), Some(1));
     }
 }

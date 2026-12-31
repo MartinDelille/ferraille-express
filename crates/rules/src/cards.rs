@@ -1,8 +1,5 @@
 //! The orders, their speed and the shared deck.
 
-use crate::HAND_SIZE;
-use crate::rng::Rng;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Order {
     FullThrottle,
@@ -62,15 +59,5 @@ pub fn deck() -> Vec<Order> {
     COMPOSITION
         .iter()
         .flat_map(|&(order, count)| std::iter::repeat_n(order, count))
-        .collect()
-}
-
-/// Shuffles a full deck and gives a hand to each robot.
-pub fn deal(robots: usize, rng: &mut Rng) -> Vec<Vec<Order>> {
-    let mut deck = deck();
-    rng.shuffle(&mut deck);
-    deck.chunks(HAND_SIZE)
-        .take(robots)
-        .map(<[Order]>::to_vec)
         .collect()
 }

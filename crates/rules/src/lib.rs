@@ -11,11 +11,13 @@ pub mod rng;
 
 pub use board::{Board, Cell, Direction, Terrain};
 pub use cards::Order;
-pub use game::{Game, GameEvent, Program, ProgramError, Robot};
+pub use game::{Game, GameEvent, Plan, Program, ProgramError, Robot, Shot};
 
-/// Number of cards dealt to each robot every turn.
+/// Number of cards dealt to an intact robot. Each damage point removes one.
 pub const HAND_SIZE: usize = 9;
 /// Number of steps in a program.
 pub const STEPS: usize = 5;
-/// Number of damage points that causes a breakdown.
-pub const BREAKDOWN_THRESHOLD: u8 = 3;
+/// Damage that a robot can take. The next point destroys it.
+pub const MAX_DAMAGE: u8 = 9;
+/// Damage of a robot that comes back after a fall or a destruction.
+pub const RESPAWN_DAMAGE: u8 = 2;

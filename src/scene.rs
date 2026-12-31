@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 use rules::{Board, Cell, Direction, Robot, Terrain};
 
+use crate::animation::BEAM_HEIGHT;
 use crate::camera::MainCamera;
 use crate::layout::Layout;
 use crate::session::{PLAYER, Session, color};
@@ -265,6 +266,15 @@ fn spawn_robots(
                     .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
             ),
         ];
+        // The barrel of the laser.
+        parts.push(
+            builder.part(
+                Cylinder::new(0.05, 0.22),
+                dark,
+                Transform::from_xyz(0.0, BEAM_HEIGHT, -0.36)
+                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            ),
+        );
         for side in [-0.29, 0.29] {
             parts.push(builder.part(
                 Cuboid::new(0.12, 0.18, 0.60),

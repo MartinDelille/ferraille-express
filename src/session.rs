@@ -1,7 +1,7 @@
 //! The current game and the program that the player prepares.
 
 use bevy::prelude::*;
-use rules::{Board, Game, GameEvent, Order, Program, STEPS, bot};
+use rules::{Board, Game, GameEvent, Order, Plan, Program, STEPS, bot};
 // The standard clock panics on the web. Elsewhere, this is the standard clock.
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,8 @@ pub struct Session {
     pub game: Game,
     /// For each step, index of the chosen card in the hand.
     pub choices: [Option<usize>; STEPS],
+    /// The robot of the player goes out of service after this turn.
+    pub shut_down: bool,
 }
 
 /// Requests a new game.
@@ -54,6 +56,7 @@ impl Session {
         Self {
             game: Game::new(board, NAMES.len(), seed),
             choices: [None; STEPS],
+            shut_down: false,
         }
     }
 
@@ -61,8 +64,20 @@ impl Session {
         self.game.hand(PLAYER)
     }
 
-    pub fn is_broken(&self, step: usize) -> bool {
-        self.game.robots()[PLAYER].broken[step]
+    /// Order that damage blocks on this step.
+    pub fn locked(&self, step: usize) -> Option<Order> {
+        self.game.robots()[PLAYER].locked[step]
+    }
+
+    /// The robot of the player repairs itself and skips this turn.
+    pub fn is_down(&self) -> bool {
+        self.game.robots()[PLAYER].down
+    }
+
+    /// Order of a step: blocked, or chosen in the hand.
+    pub fn order(&self, step: usize) -> Option<Order> {
+        self.locked(step)
+            .or_else(|| self.choices[step].map(|card| self.hand()[card]))
     }
 
     /// Puts a card on the first free step, or takes it back.
@@ -72,9 +87,7 @@ impl Session {
         }
         if let Some(step) = self.choices.iter().position(|&c| c == Some(card)) {
             self.choices[step] = None;
-        } else if let Some(step) =
-            (0..STEPS).find(|&e| self.choices[e].is_none() && !self.is_broken(e))
-        {
+        } else if let Some(step) = (0..STEPS).find(|&e| self.order(e).is_none()) {
             self.choices[step] = Some(card);
         }
     }
@@ -86,7 +99,7 @@ impl Session {
     }
 
     pub fn is_ready(&self) -> bool {
-        (0..STEPS).all(|e| self.choices[e].is_some() != self.is_broken(e))
+        self.is_down() || (0..STEPS).all(|step| self.order(step).is_some())
     }
 
     /// Adds the programs of the bots and plays the turn.
@@ -94,16 +107,20 @@ impl Session {
         if !self.is_ready() {
             return None;
         }
-        let program = self.choices.map(|c| c.map(|card| self.hand()[card]));
-        let programs: Vec<Program> = (0..self.game.robots().len())
+        let program = std::array::from_fn(|step| self.order(step));
+        let plans: Vec<Plan> = (0..self.game.robots().len())
             .map(|robot| match robot {
-                PLAYER => program,
+                PLAYER => Plan {
+                    program,
+                    shut_down: self.shut_down,
+                },
                 _ => bot::choose(&self.game, robot),
             })
             .collect();
-        match self.game.play_turn(&programs) {
+        match self.game.play_turn(&plans) {
             Ok(events) => {
                 self.choices = [None; STEPS];
+                self.shut_down = false;
                 Some(TurnPlayed { program, events })
             }
             Err(error) => {

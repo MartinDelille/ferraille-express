@@ -1,30 +1,37 @@
 //! The bot: it tries every program that its hand allows.
 
-use crate::STEPS;
 use crate::board::Board;
 use crate::cards::Order;
-use crate::game::{Game, Program, Robot, Simulation};
-use crate::rng::Rng;
+use crate::game::{Game, Plan, Program, Robot, Simulation};
+use crate::{MAX_DAMAGE, STEPS};
+
+/// From this damage, a step is blocked: the bot prefers to repair.
+const SHUT_DOWN_DAMAGE: u8 = MAX_DAMAGE - STEPS as u8 + 1;
 
 /// Chooses a program for a robot. The bot assumes that it is alone on the
-/// board: it knows only its own hand, so pushes surprise it.
-pub fn choose(game: &Game, robot: usize) -> Program {
+/// board: it knows only its own hand, so pushes and shots surprise it.
+pub fn choose(game: &Game, robot: usize) -> Plan {
+    let state = &game.robots()[robot];
+    if state.down {
+        return Plan::default();
+    }
     let mut search = Search {
         board: game.board(),
-        broken: game.robots()[robot].broken,
+        locked: state.locked,
         attempt: [None; STEPS],
         best: None,
     };
     let mut hand = game.hand(robot).to_vec();
-    let mut start = game.robots()[robot].clone();
-    start.broken = [false; STEPS];
-    search.explore(0, &start, 0, &mut hand);
-    search.best.expect("a hand always fills a program").1
+    search.explore(0, state, 0, &mut hand);
+    Plan {
+        program: search.best.expect("a hand always fills a program").1,
+        shut_down: state.damage >= SHUT_DOWN_DAMAGE,
+    }
 }
 
 struct Search<'a> {
     board: &'a Board,
-    broken: [bool; STEPS],
+    locked: Program,
     attempt: Program,
     best: Option<(i64, Program)>,
 }
@@ -38,8 +45,8 @@ impl Search<'_> {
             }
             return;
         }
-        if self.broken[step] {
-            self.attempt[step] = None;
+        if self.locked[step].is_some() {
+            self.attempt[step] = self.locked[step];
             self.simulate(step, robot, damage, hand);
             return;
         }
@@ -57,15 +64,14 @@ impl Search<'_> {
 
     fn simulate(&mut self, step: usize, robot: &Robot, damage: i64, hand: &mut Vec<Order>) {
         let mut next = robot.clone();
-        next.damage = 0;
         let finished = robot.beacons == self.board.beacons().len();
         if robot.active && !finished {
-            let mut simulation = Simulation::new(self.board, vec![next], Rng::new(0));
+            let mut simulation = Simulation::new(self.board, vec![next]);
             let won = simulation.play_step(&[self.attempt[step]], 0).is_some();
             next = simulation.robots.remove(0);
             // An early win is better than a late win.
             let delay = if won { step as i64 } else { 0 };
-            let damage = damage + i64::from(next.damage) + delay;
+            let damage = damage + i64::from(next.damage) - i64::from(robot.damage) + delay;
             self.explore(step + 1, &next, damage, hand);
         } else {
             self.explore(step + 1, &next, damage, hand);

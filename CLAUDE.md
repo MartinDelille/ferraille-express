@@ -38,7 +38,7 @@ The workspace has two crates. The dependency goes one way only:
 
 ### A turn
 
-1. `Session` (`src/session.rs`) holds the `Game` and the cards that the player chose. `Session::launch` asks `bot::choose` for the other programs and calls `Game::play_turn`.
+1. `Session` (`src/session.rs`) holds the `Game` and the cards that the player chose. `Session::launch` asks `bot::choose` for the plans of the bots and calls `Game::play_turn`. A `Plan` is a program and the choice to go out of service for the next turn.
 2. `play_turn` computes the whole turn at once and returns a `Vec<GameEvent>`, sent as a `TurnPlayed` message.
 3. `src/animation.rs` plays these events one by one during `Phase::Running`.
 

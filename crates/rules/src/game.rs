@@ -2,13 +2,30 @@
 
 use std::fmt;
 
-use crate::board::{Board, Cell, Direction, Terrain};
-use crate::cards::{Order, deal, deck};
+use crate::board::{Board, Cell, Direction, Laser, Terrain};
+use crate::cards::{Order, deck};
 use crate::rng::Rng;
-use crate::{BREAKDOWN_THRESHOLD, HAND_SIZE, STEPS};
+use crate::{HAND_SIZE, MAX_DAMAGE, RESPAWN_DAMAGE, STEPS};
 
-/// One order per step. A broken step stays empty.
+/// One order per step. The program of a robot out of service is empty.
 pub type Program = [Option<Order>; STEPS];
+
+/// What a robot decides for a turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub program: Program,
+    /// Goes out of service for the whole next turn, to repair all the damage.
+    pub shut_down: bool,
+}
+
+impl From<Program> for Plan {
+    fn from(program: Program) -> Self {
+        Self {
+            program,
+            shut_down: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Robot {
@@ -17,11 +34,13 @@ pub struct Robot {
     /// Number of validated beacons. It is also the index of the next one.
     pub beacons: usize,
     pub damage: u8,
-    /// Broken steps for the turn to program.
-    pub broken: [bool; STEPS],
-    /// Cell where the robot comes back after a fall.
+    /// Orders that damage blocks on their step: they play again each turn.
+    pub locked: Program,
+    /// Out of service for the turn to program: no order and no shot.
+    pub down: bool,
+    /// Cell where the robot comes back after a fall or a destruction.
     pub respawn: Cell,
-    /// False between a fall and the end of the turn.
+    /// False between a fall or a destruction and the end of the turn.
     pub active: bool,
 }
 
@@ -32,11 +51,36 @@ impl Robot {
             direction,
             beacons: 0,
             damage: 0,
-            broken: [false; STEPS],
+            locked: [None; STEPS],
+            down: false,
             respawn: cell,
             active: true,
         }
     }
+
+    /// From the fifth point, each damage point blocks one more step, starting
+    /// with the last one.
+    pub fn is_step_locked(&self, step: usize) -> bool {
+        step + usize::from(self.damage) >= usize::from(MAX_DAMAGE)
+    }
+
+    fn hand_size(&self) -> usize {
+        if self.down {
+            0
+        } else {
+            HAND_SIZE.saturating_sub(self.damage.into())
+        }
+    }
+}
+
+/// A laser beam, from the first cell to the last one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shot {
+    /// The robot that fires, or nothing for a laser of the board.
+    pub shooter: Option<usize>,
+    pub start: Cell,
+    pub end: Cell,
+    pub target: Option<usize>,
 }
 
 /// What happens during a turn, in order. Robots are indices.
@@ -47,7 +91,8 @@ pub enum GameEvent {
         robot: usize,
         order: Order,
     },
-    BrokenStep {
+    /// The robot is out of service for this turn and has no more damage.
+    ShutDown {
         robot: usize,
     },
     /// One move: the first robot advances, the others are pushed.
@@ -60,16 +105,14 @@ pub enum GameEvent {
         direction: Direction,
     },
     Conveyor(Vec<(usize, Cell)>),
-    /// First and last cell of each beam.
-    Lasers(Vec<(Cell, Cell)>),
+    /// All the beams of a step, when at least one hits a robot.
+    Lasers(Vec<Shot>),
     Damage {
         robot: usize,
         damage: u8,
     },
-    /// This step will be skipped next turn.
-    Breakdown {
+    Destroyed {
         robot: usize,
-        step: usize,
     },
     Fall {
         robot: usize,
@@ -85,6 +128,7 @@ pub enum GameEvent {
     Respawn {
         robot: usize,
         cell: Cell,
+        damage: u8,
     },
     Victory {
         robot: usize,
@@ -96,7 +140,8 @@ pub enum ProgramError {
     GameOver,
     ProgramCount,
     EmptyStep { robot: usize, step: usize },
-    BrokenStep { robot: usize, step: usize },
+    LockedStep { robot: usize, step: usize },
+    OutOfService { robot: usize },
     MissingCard { robot: usize, order: Order },
 }
 
@@ -108,8 +153,11 @@ impl fmt::Display for ProgramError {
             Self::EmptyStep { robot, step } => {
                 write!(f, "robot {robot}: step {} is empty", step + 1)
             }
-            Self::BrokenStep { robot, step } => {
-                write!(f, "robot {robot}: step {} is broken", step + 1)
+            Self::LockedStep { robot, step } => {
+                write!(f, "robot {robot}: step {} is locked", step + 1)
+            }
+            Self::OutOfService { robot } => {
+                write!(f, "robot {robot} is out of service")
             }
             Self::MissingCard { robot, order } => {
                 write!(f, "robot {robot}: not enough \"{}\" cards", order.name())
@@ -125,18 +173,14 @@ impl std::error::Error for ProgramError {}
 pub(crate) struct Simulation<'a> {
     pub board: &'a Board,
     pub robots: Vec<Robot>,
-    pub next_broken: Vec<[bool; STEPS]>,
-    pub rng: Rng,
     pub log: Option<Vec<GameEvent>>,
 }
 
 impl<'a> Simulation<'a> {
-    pub fn new(board: &'a Board, robots: Vec<Robot>, rng: Rng) -> Self {
+    pub fn new(board: &'a Board, robots: Vec<Robot>) -> Self {
         Self {
             board,
-            next_broken: vec![[false; STEPS]; robots.len()],
             robots,
-            rng,
             log: None,
         }
     }
@@ -154,12 +198,8 @@ impl<'a> Simulation<'a> {
         let mut queue: Vec<(usize, Order)> = Vec::with_capacity(count);
         for rank in 0..count {
             let robot = (priority + rank) % count;
-            if !self.robots[robot].active {
-                continue;
-            }
-            match orders[robot] {
-                Some(order) => queue.push((robot, order)),
-                None => self.record(|| GameEvent::BrokenStep { robot }),
+            if let (true, Some(order)) = (self.robots[robot].active, orders[robot]) {
+                queue.push((robot, order));
             }
         }
         // The sort is stable: at equal speed, the priority order remains.
@@ -238,7 +278,6 @@ impl<'a> Simulation<'a> {
             if self.board.is_deadly(self.robots[robot].cell) {
                 self.robots[robot].active = false;
                 self.record(|| GameEvent::Fall { robot });
-                self.damage_robot(robot);
             }
         }
     }
@@ -285,46 +324,66 @@ impl<'a> Simulation<'a> {
         self.check_falls(&moving);
     }
 
+    /// The lasers of the board and of the robots fire at the same time.
     fn fire_lasers(&mut self) {
-        let mut beams = Vec::new();
-        let mut hits = Vec::new();
+        let mut shots = Vec::new();
         for &laser in self.board.lasers() {
-            let mut end = laser.origin;
-            for cell in self.board.laser_path(laser) {
-                end = cell;
-                if let Some(robot) = self.occupant(cell) {
-                    hits.push(robot);
-                    break;
-                }
+            shots.push(self.shoot(None, laser));
+        }
+        for (index, robot) in self.robots.iter().enumerate() {
+            if robot.active && !robot.down {
+                let laser = Laser {
+                    origin: robot.cell,
+                    direction: robot.direction,
+                };
+                shots.push(self.shoot(Some(index), laser));
             }
-            beams.push((laser.origin, end));
         }
         // A shot without a target changes nothing, so do not animate it.
-        if hits.is_empty() {
+        let targets: Vec<usize> = shots.iter().filter_map(|shot| shot.target).collect();
+        if targets.is_empty() {
             return;
         }
-        self.record(|| GameEvent::Lasers(beams));
-        for robot in hits {
+        self.record(|| GameEvent::Lasers(shots));
+        for robot in targets {
             self.damage_robot(robot);
         }
     }
 
+    /// Follows a beam up to the first robot or wall.
+    fn shoot(&self, shooter: Option<usize>, laser: Laser) -> Shot {
+        let mut shot = Shot {
+            shooter,
+            start: laser.origin,
+            end: laser.origin,
+            target: None,
+        };
+        // A robot does not hit itself.
+        let skipped = usize::from(shooter.is_some());
+        for cell in self.board.laser_path(laser).skip(skipped) {
+            shot.end = cell;
+            shot.target = self.occupant(cell);
+            if shot.target.is_some() {
+                break;
+            }
+        }
+        shot
+    }
+
     fn damage_robot(&mut self, robot: usize) {
-        self.robots[robot].damage += 1;
-        let damage = self.robots[robot].damage;
-        self.record(|| GameEvent::Damage { robot, damage });
-        if damage < BREAKDOWN_THRESHOLD {
+        let state = &mut self.robots[robot];
+        // Another beam of the same step can already have destroyed it.
+        if !state.active {
             return;
         }
-        self.robots[robot].damage -= BREAKDOWN_THRESHOLD;
-        let healthy: Vec<usize> = (0..STEPS)
-            .filter(|&e| !self.next_broken[robot][e])
-            .collect();
-        if !healthy.is_empty() {
-            let step = healthy[self.rng.below(healthy.len())];
-            self.next_broken[robot][step] = true;
-            self.record(|| GameEvent::Breakdown { robot, step });
+        if state.damage == MAX_DAMAGE {
+            state.active = false;
+            self.record(|| GameEvent::Destroyed { robot });
+            return;
         }
+        state.damage += 1;
+        let damage = state.damage;
+        self.record(|| GameEvent::Damage { robot, damage });
     }
 
     fn visit_cells(&mut self) -> Option<usize> {
@@ -369,7 +428,12 @@ impl<'a> Simulation<'a> {
                 .expect("a board has more free cells than robots");
             self.robots[robot].cell = cell;
             self.robots[robot].active = true;
-            self.record(|| GameEvent::Respawn { robot, cell });
+            self.robots[robot].damage = RESPAWN_DAMAGE;
+            self.record(|| GameEvent::Respawn {
+                robot,
+                cell,
+                damage: RESPAWN_DAMAGE,
+            });
         }
     }
 }
@@ -404,15 +468,42 @@ impl Game {
             .iter()
             .map(|&cell| Robot::new(cell, Direction::North))
             .collect();
-        Self {
+        let mut game = Self {
             board,
             robots,
-            hands: deal(count, &mut rng),
+            hands: Vec::new(),
             rng,
             priority: 0,
             turn: 1,
             winner: None,
+        };
+        game.deal();
+        game
+    }
+
+    /// Shuffles all the cards that are not locked and gives the new hands.
+    fn deal(&mut self) {
+        let mut deck = deck();
+        for order in self.robots.iter().flat_map(|r| r.locked).flatten() {
+            if let Some(card) = deck.iter().position(|&c| c == order) {
+                deck.swap_remove(card);
+            }
         }
+        self.rng.shuffle(&mut deck);
+        for robot in &mut self.robots {
+            // A robot damaged while it is out of service has no order to
+            // block: a random card takes the place.
+            for step in 0..STEPS {
+                if !robot.down && robot.is_step_locked(step) && robot.locked[step].is_none() {
+                    robot.locked[step] = deck.pop();
+                }
+            }
+        }
+        self.hands = self
+            .robots
+            .iter()
+            .map(|robot| deck.split_off(deck.len() - robot.hand_size()))
+            .collect();
     }
 
     pub fn board(&self) -> &Board {
@@ -440,27 +531,36 @@ impl Game {
         self.winner
     }
 
-    fn validate(&self, programs: &[Program]) -> Result<(), ProgramError> {
+    fn validate(&self, plans: &[Plan]) -> Result<(), ProgramError> {
         if self.winner.is_some() {
             return Err(ProgramError::GameOver);
         }
-        if programs.len() != self.robots.len() {
+        if plans.len() != self.robots.len() {
             return Err(ProgramError::ProgramCount);
         }
-        for (robot, program) in programs.iter().enumerate() {
-            let mut hand = self.hands[robot].clone();
-            for (step, order) in program.iter().enumerate() {
-                match (order, self.robots[robot].broken[step]) {
-                    (None, true) => {}
-                    (None, false) => return Err(ProgramError::EmptyStep { robot, step }),
-                    (Some(_), true) => return Err(ProgramError::BrokenStep { robot, step }),
-                    (&Some(order), false) => match hand.iter().position(|&c| c == order) {
-                        Some(card) => {
-                            hand.swap_remove(card);
-                        }
-                        None => return Err(ProgramError::MissingCard { robot, order }),
-                    },
+        for (robot, plan) in plans.iter().enumerate() {
+            let state = &self.robots[robot];
+            if state.down {
+                if plan.program != [None; STEPS] {
+                    return Err(ProgramError::OutOfService { robot });
                 }
+                continue;
+            }
+            let mut hand = self.hands[robot].clone();
+            for (step, order) in plan.program.into_iter().enumerate() {
+                if state.locked[step].is_some() {
+                    if order != state.locked[step] {
+                        return Err(ProgramError::LockedStep { robot, step });
+                    }
+                    continue;
+                }
+                let Some(order) = order else {
+                    return Err(ProgramError::EmptyStep { robot, step });
+                };
+                let Some(card) = hand.iter().position(|&c| c == order) else {
+                    return Err(ProgramError::MissingCard { robot, order });
+                };
+                hand.swap_remove(card);
             }
         }
         Ok(())
@@ -468,38 +568,46 @@ impl Game {
 
     /// Plays the five steps, prepares the next turn and returns what happened.
     /// On error, the game does not change.
-    pub fn play_turn(&mut self, programs: &[Program]) -> Result<Vec<GameEvent>, ProgramError> {
-        self.validate(programs)?;
+    pub fn play_turn(&mut self, plans: &[Plan]) -> Result<Vec<GameEvent>, ProgramError> {
+        self.validate(plans)?;
         let robots = std::mem::take(&mut self.robots);
-        let mut simulation = Simulation::new(&self.board, robots, self.rng.clone());
+        let mut simulation = Simulation::new(&self.board, robots);
         simulation.log = Some(Vec::new());
+        for robot in 0..plans.len() {
+            if simulation.robots[robot].down {
+                simulation.robots[robot].damage = 0;
+                simulation.record(|| GameEvent::ShutDown { robot });
+            }
+        }
         for step in 0..STEPS {
             simulation.record(|| GameEvent::Step(step));
-            let orders: Vec<_> = programs.iter().map(|p| p[step]).collect();
+            let orders: Vec<_> = plans.iter().map(|plan| plan.program[step]).collect();
             self.winner = simulation.play_step(&orders, self.priority);
             if self.winner.is_some() {
                 break;
             }
         }
         if self.winner.is_none() {
+            for (robot, plan) in simulation.robots.iter_mut().zip(plans) {
+                // A robot that comes back is always in service.
+                robot.down = plan.shut_down && robot.active;
+            }
             simulation.respawn_robots();
         }
         let Simulation {
-            mut robots,
-            next_broken,
-            rng,
-            log,
-            ..
+            mut robots, log, ..
         } = simulation;
-        for (robot, broken) in robots.iter_mut().zip(next_broken) {
-            robot.broken = broken;
+        for (robot, plan) in robots.iter_mut().zip(plans) {
+            robot.locked = std::array::from_fn(|step| {
+                let locked = !robot.down && robot.is_step_locked(step);
+                locked.then_some(plan.program[step]).flatten()
+            });
         }
         self.robots = robots;
-        self.rng = rng;
         if self.winner.is_none() {
             self.turn += 1;
             self.priority = (self.priority + 1) % self.robots.len();
-            self.hands = deal(self.robots.len(), &mut self.rng);
+            self.deal();
         }
         Ok(log.unwrap_or_default())
     }
@@ -523,7 +631,7 @@ mod tests {
             .iter()
             .map(|&(x, y, d)| Robot::new(Cell::new(x, y), d))
             .collect();
-        let mut simulation = Simulation::new(&board, robots, Rng::new(1));
+        let mut simulation = Simulation::new(&board, robots);
         simulation.log = Some(Vec::new());
         let winner = simulation.play_step(orders, priority);
         (simulation.robots, simulation.log.unwrap(), winner)
@@ -579,7 +687,6 @@ mod tests {
         let (robots, log, _) = step(layout, &robots, &orders, 0);
         assert_eq!(robots[0].cell, Cell::new(2, 0));
         assert!(robots[0].active && !robots[1].active);
-        assert_eq!(robots[1].damage, 1);
         assert!(!log.contains(&GameEvent::OrderPlayed {
             robot: 1,
             order: Retreat
@@ -656,7 +763,7 @@ mod tests {
         let board = Board::parse("A+1").unwrap();
         let mut robot = Robot::new(Cell::new(1, 0), North);
         robot.damage = 2;
-        let mut simulation = Simulation::new(&board, vec![robot], Rng::new(1));
+        let mut simulation = Simulation::new(&board, vec![robot]);
         simulation.play_step(&[None], 0);
         assert_eq!(simulation.robots[0].damage, 1);
     }
@@ -679,41 +786,143 @@ mod tests {
     }
 
     #[test]
-    fn three_damage_break_a_step_for_one_turn_only() {
-        // The robot stays under the laser: five damage, so one breakdown and 2 left.
-        let mut game = game("A...1\nlaser 0 0 E", [PivotRight; HAND_SIZE]);
-        let log = game.play_turn(&[[Some(PivotRight); STEPS]]).unwrap();
-        let step = log
-            .iter()
-            .find_map(|e| match e {
-                GameEvent::Breakdown { step, .. } => Some(*step),
-                _ => None,
-            })
-            .unwrap();
-        assert!(game.robots[0].broken[step]);
-        assert_eq!(game.robots[0].damage, 2);
-
-        game.robots[0].damage = 0;
-        game.board = Board::parse("A...1").unwrap();
-        game.hands[0] = vec![PivotRight; HAND_SIZE];
-        let mut program = [Some(PivotRight); STEPS];
+    fn robots_fire_ahead_and_hit_only_the_first_robot() {
+        let robots = [(0, 0, East), (3, 0, West), (5, 0, North)];
+        let (robots, log, _) = step(CORRIDOR, &robots, &[None; 3], 0);
+        let damage: Vec<u8> = robots.iter().map(|r| r.damage).collect();
+        assert_eq!(damage, [1, 1, 0]);
+        let shots = log.iter().find_map(|event| match event {
+            GameEvent::Lasers(shots) => Some(shots.clone()),
+            _ => None,
+        });
         assert_eq!(
-            game.play_turn(&[program]),
-            Err(ProgramError::BrokenStep { robot: 0, step })
+            shots.unwrap()[0],
+            Shot {
+                shooter: Some(0),
+                start: Cell::new(0, 0),
+                end: Cell::new(3, 0),
+                target: Some(1),
+            }
         );
-        program[step] = None;
-        let log = game.play_turn(&[program]).unwrap();
-        assert!(log.contains(&GameEvent::BrokenStep { robot: 0 }));
-        assert_eq!(game.robots[0].broken, [false; STEPS]);
+    }
+
+    #[test]
+    fn a_wall_stops_the_shot_of_a_robot() {
+        let layout = "A......1\n........\nwall 1 0 E";
+        let robots = [(0, 0, East), (3, 0, North)];
+        let (robots, _, _) = step(layout, &robots, &[None; 2], 0);
+        assert_eq!(robots[1].damage, 0);
+    }
+
+    #[test]
+    fn the_tenth_damage_point_destroys_the_robot() {
+        let mut game = game("A...1\nlaser 0 0 E", [PivotRight; HAND_SIZE]);
+        game.robots[0].damage = 8;
+        game.hands[0].truncate(1);
+        game.robots[0].locked[1..].fill(Some(PivotRight));
+        let log = game.play_turn(&[[Some(PivotRight); STEPS].into()]).unwrap();
+        let damaged = GameEvent::Damage {
+            robot: 0,
+            damage: 9,
+        };
+        assert!(log.contains(&damaged));
+        assert!(log.contains(&GameEvent::Destroyed { robot: 0 }));
+        let robot = &game.robots[0];
+        assert!(robot.active);
+        assert_eq!(robot.damage, RESPAWN_DAMAGE);
+        assert_eq!(robot.locked, [None; STEPS]);
+        assert_eq!(game.hand(0).len(), 7);
+    }
+
+    #[test]
+    fn damage_reduces_the_hand_and_locks_the_last_steps() {
+        let mut game = game("A...1", [PivotRight; HAND_SIZE]);
+        for (damage, cards, locked) in [(0, 9, 0), (4, 5, 0), (5, 4, 1), (7, 2, 3), (9, 0, 5)] {
+            game.robots[0] = Robot::new(Cell::new(0, 0), North);
+            game.robots[0].damage = damage;
+            game.hands[0] = vec![PivotRight; HAND_SIZE];
+            game.play_turn(&[[Some(PivotRight); STEPS].into()]).unwrap();
+            assert_eq!(game.hand(0).len(), cards, "{damage}");
+            let expected: Program =
+                std::array::from_fn(|step| (step >= STEPS - locked).then_some(PivotRight));
+            assert_eq!(game.robots[0].locked, expected, "{damage}");
+        }
+    }
+
+    #[test]
+    fn a_locked_order_cannot_change() {
+        let mut game = game("A...1", [PivotRight; HAND_SIZE]);
+        game.robots[0].damage = 5;
+        game.robots[0].locked[4] = Some(UTurn);
+        assert_eq!(
+            game.play_turn(&[[Some(PivotRight); STEPS].into()]),
+            Err(ProgramError::LockedStep { robot: 0, step: 4 })
+        );
+        let mut program = [Some(PivotRight); STEPS];
+        program[4] = Some(UTurn);
+        assert!(game.play_turn(&[program.into()]).is_ok());
+    }
+
+    #[test]
+    fn a_shutdown_repairs_everything_and_skips_one_turn() {
+        let mut game = game("A...1", [PivotRight; HAND_SIZE]);
+        game.robots[0].damage = 4;
+        let plan = Plan {
+            program: [Some(PivotRight); STEPS],
+            shut_down: true,
+        };
+        game.play_turn(&[plan]).unwrap();
+        assert!(game.robots[0].down);
+        assert_eq!(
+            game.robots[0].damage, 4,
+            "the repair is during the next turn"
+        );
+        assert!(game.hand(0).is_empty());
+
+        assert_eq!(
+            game.play_turn(&[plan]),
+            Err(ProgramError::OutOfService { robot: 0 })
+        );
+        let log = game.play_turn(&[Plan::default()]).unwrap();
+        assert_eq!(log[0], GameEvent::ShutDown { robot: 0 });
+        assert!(play_order(&log).is_empty());
+        assert!(!game.robots[0].down);
+        assert_eq!(game.robots[0].damage, 0);
+        assert_eq!(game.hand(0).len(), HAND_SIZE);
+    }
+
+    #[test]
+    fn a_robot_out_of_service_does_not_fire_but_takes_damage() {
+        let board = Board::parse(CORRIDOR).unwrap();
+        let mut down = Robot::new(Cell::new(0, 0), East);
+        down.down = true;
+        let other = Robot::new(Cell::new(3, 0), West);
+        let mut simulation = Simulation::new(&board, vec![down, other]);
+        simulation.play_step(&[None; 2], 0);
+        assert_eq!(simulation.robots[0].damage, 1);
+        assert_eq!(simulation.robots[1].damage, 0);
+    }
+
+    #[test]
+    fn damage_while_out_of_service_locks_random_orders() {
+        let mut game = game("A...1\nlaser 0 0 E", [PivotRight; HAND_SIZE]);
+        game.robots[0].down = true;
+        game.play_turn(&[Plan::default()]).unwrap();
+        assert_eq!(game.robots[0].damage, 5);
+        assert!(game.robots[0].locked[4].is_some());
+        assert_eq!(game.robots[0].locked[..4], [None; 4]);
     }
 
     #[test]
     fn a_fallen_robot_comes_back_at_the_end_of_the_turn() {
         let mut game = game(".A...1", [Nudge; HAND_SIZE]);
-        let log = game.play_turn(&[[Some(Nudge); STEPS]]).unwrap();
+        let log = game.play_turn(&[[Some(Nudge); STEPS].into()]).unwrap();
         let robot = &game.robots[0];
         assert!(robot.active);
-        assert_eq!((robot.cell, robot.damage), (Cell::new(1, 0), 1));
+        assert_eq!(
+            (robot.cell, robot.damage),
+            (Cell::new(1, 0), RESPAWN_DAMAGE)
+        );
         assert_eq!(play_order(&log), [0], "the rest of the program is lost");
     }
 
@@ -723,7 +932,7 @@ mod tests {
         let mut absent = Robot::new(Cell::new(1, 0), North);
         absent.active = false;
         let present = Robot::new(Cell::new(1, 0), North);
-        let mut simulation = Simulation::new(&board, vec![absent, present], Rng::new(1));
+        let mut simulation = Simulation::new(&board, vec![absent, present]);
         simulation.respawn_robots();
         assert_eq!(cells(&simulation.robots), [(0, 0), (1, 0)]);
     }
@@ -732,8 +941,8 @@ mod tests {
     fn an_invalid_program_does_not_change_the_game() {
         let mut game = game(CORRIDOR, [PivotRight; HAND_SIZE]);
         let before = game.robots.clone();
-        assert!(game.play_turn(&[[None; STEPS]]).is_err());
-        assert!(game.play_turn(&[[Some(Retreat); STEPS]]).is_err());
+        assert!(game.play_turn(&[[None; STEPS].into()]).is_err());
+        assert!(game.play_turn(&[[Some(Retreat); STEPS].into()]).is_err());
         assert!(game.play_turn(&[]).is_err());
         assert_eq!((game.robots.clone(), game.turn), (before, 1));
     }

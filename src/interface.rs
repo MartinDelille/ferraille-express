@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, ActivateOnPress, Button};
-use rules::{BREAKDOWN_THRESHOLD, HAND_SIZE, Order, STEPS};
+use rules::{HAND_SIZE, MAX_DAMAGE, Order, Robot, STEPS};
 
 use crate::animation::Dashboard;
 use crate::camera::ViewSettings;
@@ -13,7 +13,7 @@ const FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
 const BACKGROUND: Color = Color::srgb(0.12, 0.13, 0.16);
 const CARD: Color = Color::srgb(0.88, 0.86, 0.79);
 const EMPTY: Color = Color::srgb(0.20, 0.21, 0.25);
-const BROKEN: Color = Color::srgb(0.45, 0.12, 0.12);
+const LOCKED: Color = Color::srgb(0.45, 0.12, 0.12);
 const ACCENT: Color = Color::srgb(0.98, 0.62, 0.12);
 const TEXT: Color = Color::srgb(0.90, 0.90, 0.92);
 const MUTED: Color = Color::srgb(0.60, 0.62, 0.67);
@@ -34,6 +34,7 @@ enum Action {
     Card(usize),
     Step(usize),
     Launch,
+    ShutDown,
     PlayAgain,
     Tilt,
     Follow,
@@ -61,7 +62,10 @@ impl Plugin for InterfacePlugin {
                             .or_eager(state_changed::<Phase>),
                     ),
                     build_toolbar.run_if(
-                        resource_changed::<ViewSettings>.or_eager(resource_changed::<Layout>),
+                        resource_changed::<ViewSettings>
+                            .or_eager(resource_changed::<Session>)
+                            .or_eager(resource_changed::<Layout>)
+                            .or_eager(state_changed::<Phase>),
                     ),
                 )
                     // Before the whole UI pipeline, so that new nodes are drawn at once.
@@ -93,6 +97,7 @@ fn handle_click(
         (Action::Card(card), Phase::Programming) => session.toggle_card(*card),
         (Action::Step(step), Phase::Programming) => session.choices[*step] = None,
         (Action::Launch, Phase::Programming) => launch(&mut session, &mut next_phase, &mut turns),
+        (Action::ShutDown, Phase::Programming) => session.shut_down = !session.shut_down,
         (Action::PlayAgain, Phase::Finished) => {
             games.write(NewGame);
         }
@@ -129,6 +134,9 @@ fn handle_keys(
             }
             if keys.just_pressed(KeyCode::Backspace) {
                 session.take_back_last();
+            }
+            if keys.just_pressed(KeyCode::KeyH) {
+                session.shut_down = !session.shut_down;
             }
             if enter {
                 launch(&mut session, &mut next_phase, &mut turns);
@@ -257,6 +265,8 @@ fn build_toolbar(
     mut commands: Commands,
     old_toolbars: Query<Entity, With<ToolbarRoot>>,
     view: Res<ViewSettings>,
+    session: Res<Session>,
+    phase: Res<State<Phase>>,
     layout: Res<Layout>,
 ) {
     for root in &old_toolbars {
@@ -273,7 +283,7 @@ fn build_toolbar(
         true => String::new(),
         false => format!(" ({name})"),
     };
-    let buttons = [
+    let mut buttons = vec![
         (Action::Tilt, format!("Vue{}\n{tilt}", key("C"))),
         (
             Action::Follow,
@@ -281,6 +291,15 @@ fn build_toolbar(
         ),
         (Action::Speed, format!("Vitesse\n{speed}")),
     ];
+    if layout.compact {
+        // While the turn runs, the game already knows the state of the next turn.
+        let planned = match phase.get() {
+            Phase::Programming => session.shut_down,
+            _ => session.is_down(),
+        };
+        let state = if planned { "prévu" } else { "non" };
+        buttons.push((Action::ShutDown, format!("Hors service\n{state}")));
+    }
     commands
         .spawn((
             ToolbarRoot,
@@ -307,9 +326,23 @@ fn build_toolbar(
                     },
                     BackgroundColor(EMPTY),
                 ))
-                .with_child(text(label, 12.0, TEXT));
+                .with_child(text(
+                    label,
+                    if layout.compact { 11.0 } else { 12.0 },
+                    TEXT,
+                ));
             }
         });
+}
+
+fn condition(robot: &Robot) -> String {
+    if !robot.active {
+        "Hors jeu".to_string()
+    } else if robot.down {
+        "Hors service".to_string()
+    } else {
+        format!("Dégâts {}/{MAX_DAMAGE}", robot.damage)
+    }
 }
 
 /// One small box per robot, side by side.
@@ -326,14 +359,7 @@ fn compact_status(parent: &mut ChildSpawnerCommands, session: &Session, dashboar
         } else {
             ""
         };
-        let state = if robot.active {
-            format!(
-                "Balises {}/{total}\nDégâts {}/{BREAKDOWN_THRESHOLD}",
-                robot.beacons, robot.damage
-            )
-        } else {
-            "Hors du\nplateau".to_string()
-        };
+        let state = format!("Balises {}/{total}\n{}", robot.beacons, condition(robot));
         parent
             .spawn((
                 Node {
@@ -381,14 +407,7 @@ fn race_panel(parent: &mut ChildSpawnerCommands, session: &Session, dashboard: &
                     name += "  ★ jeton";
                 }
                 p.spawn(text(name, 16.0, color(index)));
-                let state = if robot.active {
-                    format!(
-                        "Balises {}/{total}   Dégâts {}/{BREAKDOWN_THRESHOLD}",
-                        robot.beacons, robot.damage
-                    )
-                } else {
-                    "Hors du plateau".to_string()
-                };
+                let state = format!("Balises {}/{total}   {}", robot.beacons, condition(robot));
                 p.spawn(text(state, 14.0, TEXT));
             });
     }
@@ -516,10 +535,41 @@ fn launch_tile(parent: &mut ChildSpawnerCommands, style: TileStyle, active: bool
         .with_child(text("Lancer", 15.0, if active { INK } else { MUTED }));
 }
 
+/// The robot of the player repairs itself: there is nothing to program.
+fn repair_panel(parent: &mut ChildSpawnerCommands, session: &Session, style: TileStyle) {
+    let size = if style.compact { 15.0 } else { 20.0 };
+    parent.spawn(text(
+        "Votre robot est hors service.\nIl se répare et ne bouge pas pendant ce tour.",
+        size,
+        TEXT,
+    ));
+    parent.spawn(style.row()).with_children(|p| {
+        button(p, "Passer le tour", true, Action::Launch);
+        if !style.compact {
+            shut_down_button(p, session);
+        }
+    });
+}
+
+fn shut_down_button(parent: &mut ChildSpawnerCommands, session: &Session) {
+    let name = if session.is_down() {
+        "Rester hors service"
+    } else {
+        "Hors service"
+    };
+    let state = if session.shut_down { "prévu" } else { "non" };
+    let name = format!("{name} : {state}");
+    button(parent, &name, session.shut_down, Action::ShutDown);
+}
+
 fn programming_panel(parent: &mut ChildSpawnerCommands, session: &Session, style: TileStyle) {
+    if session.is_down() {
+        repair_panel(parent, session, style);
+        return;
+    }
     if !style.compact {
         parent.spawn(text(
-            "Cliquez sur les cartes ou tapez 1 à 9. Retour arrière reprend une carte, Entrée lance le tour.",
+            "Cliquez sur les cartes ou tapez leur numéro. Retour arrière : reprendre. Entrée : lancer. H : hors service au prochain tour.",
             13.0,
             MUTED,
         ));
@@ -527,26 +577,32 @@ fn programming_panel(parent: &mut ChildSpawnerCommands, session: &Session, style
     parent.spawn(style.row()).with_children(|p| {
         for step in 0..STEPS {
             let note = style.step_note(step);
-            if session.is_broken(step) {
-                let note = format!("{note}\nen panne");
-                tile(p, style, None, &note, BROKEN, BROKEN, None);
+            let order = session.order(step);
+            if session.locked(step).is_some() {
+                tile(p, style, order, "bloqué", LOCKED, LOCKED, None);
                 continue;
             }
-            let order = session.choices[step].map(|card| session.hand()[card]);
             let background = if order.is_some() { CARD } else { EMPTY };
             let action = Some(Action::Step(step));
             tile(p, style, order, &note, background, MUTED, action);
         }
         if !style.compact {
             button(p, "Lancer", session.is_ready(), Action::Launch);
+            shut_down_button(p, session);
         }
     });
-    // A compact layout has two rows, and the launch button takes the last place.
+    // A compact layout has two rows, and the launch button follows the last card.
     let columns = if style.compact { STEPS } else { HAND_SIZE };
-    for (row, cards) in session.hand().chunks(columns).enumerate() {
+    let cards = session.hand().len();
+    let places = cards + usize::from(style.compact);
+    for start in (0..places).step_by(columns) {
         parent.spawn(style.row()).with_children(|p| {
-            for (column, &order) in cards.iter().enumerate() {
-                let card = row * columns + column;
+            for card in start..places.min(start + columns) {
+                if card == cards {
+                    launch_tile(p, style, session.is_ready());
+                    continue;
+                }
+                let order = session.hand()[card];
                 let placed = session.choices.contains(&Some(card));
                 let (background, border_tint) = if placed {
                     (EMPTY, ACCENT)
@@ -564,9 +620,6 @@ fn programming_panel(parent: &mut ChildSpawnerCommands, session: &Session, style
                     border_tint,
                     action,
                 );
-            }
-            if style.compact && cards.len() < columns {
-                launch_tile(p, style, session.is_ready());
             }
         });
     }
@@ -587,7 +640,7 @@ fn running_panel(parent: &mut ChildSpawnerCommands, dashboard: &Dashboard, style
             let note = style.step_note(step);
             let (background, note) = match order {
                 Some(_) => (CARD, note),
-                None => (BROKEN, format!("{note}\nen panne")),
+                None => (EMPTY, "hors\nservice".to_string()),
             };
             tile(p, style, order, &note, background, border_tint, None);
         }
