@@ -1,0 +1,68 @@
+name: Build and deploy
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  html:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Fetch all history so origin/main is available
+      - name: Fail if any commit message contains 'wip' since main
+        run: |
+          if git log --pretty=%B origin/main..HEAD | grep -iqw 'wip'; then
+            echo "Deployment blocked: commit message contains 'wip'."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the rules
+        run: cargo test -p rules --locked
+      - name: Install wasm-bindgen
+        run: |
+          # The version must be the same as in Cargo.lock.
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          name="wasm-bindgen-$version-x86_64-unknown-linux-musl"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$name.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin --strip-components=1 "$name/wasm-bindgen"
+      - run: ./web/build.sh --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: html
+          path: dist/
+
+  github-pages:
+    needs: html
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: html
+          path: build/html/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/html/
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -27,6 +27,8 @@ cargo fmt
 make serve                                             # serve dist/ on port 8000
 ```
 
+A push to `main` publishes the web version on GitHub Pages (`.github/workflows/deploy.yml`).
+
 `Makefile` is ignored by git, so a new clone does not have it. The web build needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` in the exact version of `wasm-bindgen` in `Cargo.lock`.
 
 ## Architecture
